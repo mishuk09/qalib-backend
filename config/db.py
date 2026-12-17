@@ -14,3 +14,7 @@ client = MongoClient(MONGO_URI)
 db = client.get_database("Cluster0")
 
 print("✅ MongoDB connected to Cluster0")
+
+
+
+
