@@ -773,11 +773,17 @@ def search_users():
 # -----------------------------------------
 @app.route("/api/update-survey", methods=["POST"])
 @token_required
-def update_profile(current_user_email):
+def update_survey(current_user_email):
     """
     Update parts of the user (survey, dreamteam, bigfive, etc.)
     """
-    data = request.json
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+
+    current_user, _ = find_user_snapshot(current_user_email)
+    if not current_user:
+        return jsonify({"error": "User not found"}), 404
 
     # Identify which section to update (dynamic hybrid)
     update_data = {}
@@ -791,107 +797,126 @@ def update_profile(current_user_email):
         return jsonify({"error": "No valid section to update"}), 400
 
     # ✅ Perform the update in nested structure
-    result = users_collection.update_one(
+    users_collection.update_one(
         {"_id": "users"},
         {"$set": update_data},
         array_filters=[
             {"batch.users": {"$exists": True}},
-            {"user.email": current_user_email}
+            {"user.email": current_user.get("email")}
         ]
     )
 
-    if result.modified_count == 0:
-        return jsonify({"error": "User not found"}), 404
-
+    # Re-submitting the same answers changes nothing in MongoDB; that is still a success.
     return jsonify({"message": "Profile updated successfully"}), 200
 
 
 
 
 # -----------------------------------------
-# 👤 UPDATE PROFILE ENDPOINT
+# 👤 UPDATE PROFILE ENDPOINT (Edit profile page)
 # -----------------------------------------
-# @app.route("/api/update-profile", methods=["PUT"])
-# @token_required
-# def update_profile(current_user_email):
-#     """
-#     Update user profile: fullName, email, cohortinformation, demographics.
-#     """
-#     data = request.get_json()
-    
-#     # Extract the four specific fields
-#     new_full_name = data.get("fullName")
-#     new_email = data.get("email")
-#     new_cohort = data.get("cohortinformation")
-#     new_demo = data.get("demographics")
+@app.route("/api/update-profile", methods=["PUT"])
+@token_required
+def edit_profile(current_user_email):
+    """
+    Update user profile: fullName, email, cohortinformation, demographics.
+    Only the fields that are sent are changed. cohortinformation and
+    demographics are merged into what is already stored.
+    """
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request body"}), 400
 
-#     # 1. Fetch the main users document
-#     users_doc = users_collection.find_one({"_id": "users"})
-#     if not users_doc:
-#         return jsonify({"error": "No users document found"}), 404
+    current_email = normalize_email(current_user_email)
+    current_user, _ = find_user_snapshot(current_email)
+    if not current_user:
+        return jsonify({"error": "User not found"}), 404
 
-#     user_found = False
-    
-#     # 2. Iterate through batches to find the specific user
-#     for batch in users_doc.get("batches", []):
-#         for user in batch.get("users", []):
-#             if user.get("email") == current_user_email:
-                
-#                 # Check if the new email is already taken by someone else
-#                 if new_email and new_email.lower() != current_user_email:
-#                     # Logic to check for email uniqueness across all batches
-#                     for b in users_doc["batches"]:
-#                         if any(u["email"] == new_email.lower() for u in b["users"]):
-#                             return jsonify({"error": "The new email is already registered"}), 400
-                
-#                 # 3. Apply updates only if data is provided
-#                 if new_full_name:
-#                     user["fullName"] = new_full_name
-#                 if new_email:
-#                     user["email"] = new_email.lower()
-#                 if new_cohort is not None:
-#                     # Merge cohortinformation (preserve existing keys if not provided)
-#                     if not isinstance(user.get("cohortinformation"), dict):
-#                         user["cohortinformation"] = {}
-#                     user["cohortinformation"].update(new_cohort)
-#                 if new_demo is not None:
-#                     # Merge demographics (preserve existing keys if not provided)
-#                     if not isinstance(user.get("demographics"), dict):
-#                         user["demographics"] = {}
-#                     user["demographics"].update(new_demo)
-                
-#                 user_found = True
-#                 break
-#         if user_found:
-#             break
+    update_data = {}
+    prefix = "batches.$[batch].users.$[user]"
 
-#     if not user_found:
-#         return jsonify({"error": "User not found"}), 404
+    # Full name
+    new_full_name = data.get("fullName")
+    if new_full_name is not None:
+        new_full_name = str(new_full_name).strip()
+        if not new_full_name:
+            return jsonify({"error": "Full name cannot be empty"}), 400
+        update_data[f"{prefix}.fullName"] = new_full_name
 
-#     # 4. Save the entire updated document back to MongoDB
-#     try:
-#         result = users_collection.replace_one({"_id": "users"}, users_doc, upsert=True)
-#         if result.matched_count == 0 and result.upserted_id is None:
-#             return jsonify({"error": "Failed to update user profile in database"}), 500
-#     except Exception as e:
-#         print("Database update error:", e)
-#         return jsonify({"error": f"Database error: {str(e)}"}), 500
+    # Email
+    new_email = normalize_email(data.get("email"))
+    email_changed = bool(new_email) and new_email != current_email
+    if email_changed:
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", new_email):
+            return jsonify({"error": "Please enter a valid email address"}), 400
+        existing_user, _ = find_user_snapshot(new_email)
+        if existing_user:
+            return jsonify({"error": "The new email is already registered"}), 400
+        update_data[f"{prefix}.email"] = new_email
 
-#     # 5. If the email changed, we need to issue a new JWT token
-#     new_token = None
-#     if new_email and new_email.lower() != current_user_email:
-#         new_token = create_jwt(new_email.lower())
+    # cohortinformation / demographics: merge, keep keys that were not sent
+    for section in ("cohortinformation", "demographics"):
+        incoming = data.get(section)
+        if incoming is None:
+            continue
+        if not isinstance(incoming, dict):
+            return jsonify({"error": f"{section} must be an object"}), 400
+        safe = {
+            k: v for k, v in incoming.items()
+            if isinstance(k, str) and k and "." not in k and not k.startswith("$")
+        }
+        existing = current_user.get(section)
+        if isinstance(existing, dict):
+            for key, value in safe.items():
+                update_data[f"{prefix}.{section}.{key}"] = value
+        else:
+            update_data[f"{prefix}.{section}"] = safe
 
-#     return jsonify({
-#         "message": "Profile updated successfully",
-#         "token": new_token if new_token else None,
-#         "updatedFields": {
-#             "fullName": new_full_name,
-#             "email": new_email,
-#             "cohortinformation": new_cohort,
-#             "demographics": new_demo
-#         }
-#     }), 200
+    if not update_data:
+        return jsonify({"error": "Nothing to update"}), 400
+
+    try:
+        users_collection.update_one(
+            {"_id": "users"},
+            {"$set": update_data},
+            array_filters=[
+                {"batch.users": {"$exists": True}},
+                {"user.email": current_user.get("email")},
+            ],
+        )
+    except Exception as e:
+        print("Database update error:", e)
+        return jsonify({"error": "Database error while updating profile"}), 500
+
+    new_token = None
+    if email_changed:
+        # Keep connections, posts and likes pointing at the user's new email
+        try:
+            connections_collection.update_many(
+                {"userEmail": current_email}, {"$set": {"userEmail": new_email}}
+            )
+            connections_collection.update_many(
+                {"connections.email": current_email},
+                {"$set": {"connections.$[c].email": new_email}},
+                array_filters=[{"c.email": current_email}],
+            )
+            db["posts"].update_many(
+                {"author_email": current_email}, {"$set": {"author_email": new_email}}
+            )
+            db["likes"].update_many(
+                {"user_email": current_email}, {"$set": {"user_email": new_email}}
+            )
+        except Exception as e:
+            print("Email change follow-up error:", e)
+        new_token = create_jwt(new_email)
+
+    updated_user, _ = find_user_snapshot(new_email if email_changed else current_email)
+
+    return jsonify({
+        "message": "Profile updated successfully",
+        "token": new_token,
+        "user": updated_user,
+    }), 200
 
 
 
