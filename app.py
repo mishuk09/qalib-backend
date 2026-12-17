@@ -10,11 +10,9 @@ import pandas as pd
 from flask import send_file
 import io
 import numpy as np
-# from pso import run_pso, load_dataset, comput e_group_score
 from pso import (
     run_pso as run_pso_new,
     load_dataset as load_dataset_new,
-    compute_group_score_from_values,
     compute_group_score_word,
 )
 from psov1 import (
@@ -150,12 +148,12 @@ def create_jwt(email):
  
 
 # -----------------------------------------
-# PSO -v1
+# PSO V2 (pso.py, Word-model scoring)
 # -----------------------------------------
 
-@app.route("/api/admin/pso-run", methods=["POST", "OPTIONS"])
+@app.route("/api/admin/pso-run-v2", methods=["POST", "OPTIONS"])
 @cross_origin()
-def run_pso_api():
+def run_pso_api_v2():
     try:
         if "file" not in request.files:
             return jsonify({"error": "No file uploaded"}), 400
@@ -195,7 +193,6 @@ def run_pso_api():
         )
 
         # Compute per-group fit using word-model scoring
-        from pso import compute_group_score_word
         fit = [compute_group_score_word(df_loaded, members)[0] for members in groups.values()]
 
         # Internal best index (0-based, for groups dict)
@@ -303,12 +300,12 @@ def run_pso_api():
 
 
 # -----------------------------------------
-# PSO  v2
+# PSO V1 (psov1.py, mean scoring)
 # -----------------------------------------
 
-@app.route("/api/admin/pso-run-v2", methods=["POST", "OPTIONS"])
+@app.route("/api/admin/pso-run", methods=["POST", "OPTIONS"])
 @cross_origin()
-def run_pso_api_v2():
+def run_pso_api():
     try:
         if "file" not in request.files:
             return jsonify({"error": "No file uploaded"}), 400
@@ -361,7 +358,7 @@ def run_pso_api_v2():
         best_group_number = best_group_pos + 1
 
         # -----------------------------
-        # Build detailed TXT report (same layout style as /api/admin/pso-run)
+        # Build detailed TXT report (same layout style as /api/admin/pso-run-v2)
         # -----------------------------
         name_series = df["fullName"] if "fullName" in df.columns else df.iloc[:, 0]
         df_scoring = df_new.copy()
@@ -387,7 +384,7 @@ def run_pso_api_v2():
         output_path = os.path.join(OUTPUT_FOLDER, "group_final.txt")
         with open(output_path, "w", encoding="utf-8") as f:
             f.write("=" * 100 + "\n")
-            f.write("QALIB GROUP MATCHING RESULTS (PSO V2)\n")
+            f.write("QALIB GROUP MATCHING RESULTS (PSO V1)\n")
             f.write("=" * 100 + "\n")
             f.write(f"Total Participants: {len(df_scoring)}\n")
             f.write(f"Total Groups Formed: {len(groups)}\n")
